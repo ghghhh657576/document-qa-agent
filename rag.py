@@ -203,33 +203,41 @@ def build_index(chunks):
 #补充粗筛：命中块里必须出现一个长度≥2的查询词原词（不区分大小写），
 #避免 BM25 对完全无关的问题也返回几块（例如“如何做红烧肉”）
 def search(query, chunks, bm25, topk=3):
+    empty_result = (f"未找到与「{query}」相关的内容", [])
+    if topk <= 0:
+        raise ValueError("topk 必须大于 0")
     qtokens = tokenize(query)
+    if not qtokens or not chunks:
+        return empty_result
+    if bm25 is None:
+        raise ValueError("存在文本块，但未提供检索索引")
     qwords = [w for w in qtokens if len(w) >= 2]
+    def matches_query(idx):
+        return not qwords or any(w in chunks[idx]["content"].lower() for w in qwords)
     scores = bm25.get_scores(qtokens)
-    pairs = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
-    top = [(idx, sc) for idx, sc in pairs[:topk] if sc > 0]
-    if top and qwords:
-        top = [
-            (idx, sc) for idx, sc in top
-            if any(w in chunks[idx]["content"].lower() for w in qwords)
-        ]
-    if not top and qwords:
-        # 查询词在资料里完全没出现过：直接判定没有，不拿低分块兜底
-        return f"未找到与「{query}」相关的内容", []
+    ranked = sorted(
+        enumerate(scores),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top = [(idx, float(score))
+        for idx, score in ranked if score > 0 and matches_query(idx)][:topk]
     if not top:
         qset = set(qtokens)
         overlap = []
-        for idx, ch in enumerate(chunks):
-            hit = qset & set(tokenize(ch["content"]))
-            if hit:
-                overlap.append((len(hit), idx))
-        overlap.sort(key=lambda x: (-x[0], x[1]))
-        top = [(idx, float(cnt)) for cnt, idx in overlap[:topk]]
+        for idx, chunk in enumerate(chunks):
+            if not matches_query(idx):
+                continue
+            hit_count = len(qset & set(tokenize(chunk["content"])))
+            if hit_count:
+                overlap.append((idx, float(hit_count)))
+        top = sorted(overlap,key=lambda item: (-item[1], item[0]),)[:topk]
     if not top:
-        return f"未找到与「{query}」相关的内容", []
+        return empty_result
     parts = [
-        f"块 #{idx}（来自 {chunks[idx]['source']}，相关度 {sc:.2f}）：\n{chunks[idx]['content']}"
-        for idx, sc in top
+        f"块 #{idx}（来自 {chunks[idx]['source']}，"
+        f"相关度 {score:.2f}）：\n{chunks[idx]['content']}"
+        for idx, score in top
     ]
     return "\n\n".join(parts), top
 
@@ -334,13 +342,17 @@ def agent(question, chunks, bm25, trace, max_steps=5,history=None):
     if not key:
         print("没有找到 API Key（环境变量 DEEPSEEK_API_KEY）")
         return None, []
-    client = OpenAI(api_key=key, base_url="https://api.deepseek.com")
+    client = OpenAI(
+        api_key=key,
+        base_url="https://api.deepseek.com",
+        timeout=20.0,
+        max_retries=0,
+    )
     if bm25 is None:
         return "当前资料里没有可检索的内容（全是停用词或空白），请换一份资料或检查文件内容。", []
     log = []
     seen = seed_seen(history, chunks)
     citation_retried = False
-    retrieved_this_turn = False   # 本轮是否真的调用过检索工具
     quiz_this_turn = False        # 本轮是否真的生成过练习题（出题结果不需要块引用）
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]+history+[{"role": "user", "content": question}]
     for step in range(max_steps):
@@ -390,9 +402,10 @@ def agent(question, chunks, bm25, trace, max_steps=5,history=None):
             if invalid:
                 log.append(f"引用校验仍失败：{invalid}（已重试过一次），回答已拦截")
                 return FALLBACK_CITATION, log
-            if not extract_citations(content) and not retrieved_this_turn and not quiz_this_turn:
-                # 没检索、没出题、也没引用就作答：说明模型在凭训练记忆回答，不是资料问答
-                log.append("引用校验：本轮没有检索资料，回答也没有出处，已拦截")
+            if not extract_citations(content) and not quiz_this_turn:
+                log.append("引用校验：普通回答缺少块引用，已拦截")
+                if seen:
+                    return FALLBACK_CITATION, log
                 return FALLBACK_NO_SOURCE, log
             return content, log
         messages.append(msg.model_dump())
@@ -417,7 +430,6 @@ def agent(question, chunks, bm25, trace, max_steps=5,history=None):
                     else:
                         t0 = time.time()
                         result, hits = search(q, chunks, bm25)
-                        retrieved_this_turn = True
                         for i, sc in hits:
                             seen[i] = chunks[i]["source"]
                         trace.append({
